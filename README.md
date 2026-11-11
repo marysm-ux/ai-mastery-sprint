@@ -30,5 +30,5 @@
 
 # 3\. Activate the environment and install dependencies: `pip install -r requirements.txt`
 
-# 4\. Run the API server: `uvicorn day6\_api:app --reload`
+# 4\. Run the API server: `uvicorn day6_api:app --reload`
 
