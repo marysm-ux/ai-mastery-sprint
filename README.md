@@ -2,7 +2,7 @@
 
 ## Live Cloud Demo
 🚀 **Interact with the deployed AI model live in your browser:**  
-https://marym-ux-ai-mastery-sprint-day7-ui-c9g6t.streamlit.app
+https://marysm-ux-ai-mastery-sprint-day7-ui-x2sg6t.streamlit.app/
 
 ## Business Impact
 This repository contains a high-performance Machine Learning pipeline, REST API, and interactive cloud web application designed to predict algorithmic trading profitability based on market volatility and trade volume.
