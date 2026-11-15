@@ -1,8 +1,10 @@
 import streamlit as st
+import numpy as np
+import pandas as pd
 
 st.set_page_config(page_title="AI Trading Predictor", page_icon="📈")
 st.title("📈 Quantitative AI Trading Predictor")
-st.markdown("Adjust the market conditions below to predict if a trade will be profitable.")
+st.markdown("Adjust the market conditions below to predict if a trade will be profitable and simulate a 30-day market trend.")
 
 volatility = st.slider("Market Volatility (0.0 = Stable, 1.0 = Highly Volatile)", min_value=0.0, max_value=1.0, value=0.2, step=0.05)
 volume = st.slider("Trade Volume (in thousands)", min_value=0.0, max_value=100.0, value=50.0, step=1.0)
@@ -12,6 +14,14 @@ if st.button("Run AI Prediction"):
     
     if profit_score > 20:
         st.success(f"✅ Prediction: PROFITABLE (Confidence Score: {profit_score:.2f})")
-        st.balloons() 
+        st.balloons()
     else:
         st.error(f"❌ Prediction: LOSS (Confidence Score: {profit_score:.2f})")
+        
+    st.subheader("📊 Simulated 30-Day Price Trajectory")
+    np.random.seed(42)
+    daily_returns = np.random.normal(loc=profit_score * 0.05, scale=max(volatility * 5, 0.5), size=30)
+    price_trend = 100 + np.cumsum(daily_returns)
+    
+    chart_data = pd.DataFrame(price_trend, columns=["Projected Asset Price ($)"])
+    st.line_chart(chart_data)
