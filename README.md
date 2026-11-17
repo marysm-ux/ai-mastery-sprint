@@ -12,7 +12,7 @@ This repository contains a high-performance Machine Learning pipeline, REST API,
 * **Classical ML:** Scikit-Learn (Logistic Regression for feature weight analysis)
 * **Deep Learning:** PyTorch (Neural Networks and Backpropagation)
 * **API & Cloud Deployment:** FastAPI, Uvicorn (ASGI web serving), and Streamlit Community Cloud
-* **Algorithmic Efficiency:** Implementation of $O(n)$ Sliding Window, $O(n)$ Two-Pointers, $O(\log n)$ Binary Search, $O(1)$ Hash Sets & Hash Maps, and $O(n)$ Stacks.
+* **Algorithmic Efficiency:** Implementation of $O(n)$ Sliding Window, $O(n)$ Two-Pointers, $O(\log n)$ Binary Search, $O(1)$ Hash Sets & Hash Maps, $O(n)$ Stacks, and $O(1)$ Queues.
 
 ## Local Setup
 1. Clone the repository: `git clone https://github.com/marym-ux/ai-mastery-sprint.git`
