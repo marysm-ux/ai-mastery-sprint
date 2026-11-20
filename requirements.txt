@@ -5,3 +5,4 @@ torch
 fastapi
 uvicorn
 streamlit
+yfinance
