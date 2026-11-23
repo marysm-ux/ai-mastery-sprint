@@ -1,139 +1,15 @@
-import time
-from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Optional
 
 import numpy as np
 import pandas as pd
 import streamlit as st
-import yfinance as yf
 
-
-@dataclass
-class MarketSnapshot:
-    ticker: str
-    currency_symbol: str
-    current_price: float
-    annualized_return: float
-    annualized_volatility: float
-    history_df: pd.DataFrame
-    fetch_latency_ms: float
-
-
-@dataclass
-class SimulationMetrics:
-    expected_price: float
-    expected_roi_pct: float
-    var_95_pct: float
-    sharpe_ratio: float
-    avg_max_drawdown_pct: float
-    profit_probability_pct: float
-    latency_ms: float
+from risk_engine import MarketSnapshot, QuantRiskEngine, fetch_market_snapshot
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_market_data(ticker: str, period: str = "1y") -> Optional[MarketSnapshot]:
-    """Fetches historical daily closing prices and calibrates empirical GBM parameters."""
-    start_time = time.perf_counter()
-    symbol = ticker.strip().upper()
-    if not symbol:
-        return None
-
-    hist = yf.Ticker(symbol).history(period=period)
-    if hist.empty or "Close" not in hist.columns or len(hist) < 30:
-        return None
-
-    close_series = hist["Close"].dropna()
-    close_prices = close_series.to_numpy(dtype=float)
-
-    # Empirical daily log returns
-    log_returns = np.diff(np.log(close_prices))
-    mean_daily_log = float(np.mean(log_returns))
-    std_daily_log = float(np.std(log_returns, ddof=1))
-
-    # Annualize volatility and Ito-adjusted drift (252 trading days)
-    annual_vol = std_daily_log * np.sqrt(252)
-    annual_return = (mean_daily_log * 252) + (0.5 * (annual_vol ** 2))
-
-    currency = "₹" if symbol.endswith((".NS", ".BO")) else "$"
-    fetch_latency_ms = (time.perf_counter() - start_time) * 1000.0
-
-    return MarketSnapshot(
-        ticker=symbol,
-        currency_symbol=currency,
-        current_price=float(close_prices[-1]),
-        annualized_return=annual_return,
-        annualized_volatility=annual_vol,
-        history_df=pd.DataFrame({"Historical Close": close_series}),
-        fetch_latency_ms=fetch_latency_ms,
-    )
-
-
-class QuantRiskEngine:
-    """Vectorized Geometric Brownian Motion (GBM) Monte Carlo risk engine."""
-
-    TRADING_DAYS_PER_YEAR: int = 252
-    RISK_FREE_RATE: float = 0.04
-
-    @classmethod
-    def run_monte_carlo(
-        cls,
-        initial_price: float,
-        annual_return: float,
-        annual_volatility: float,
-        horizon_days: int,
-        num_simulations: int,
-        seed: Optional[int] = None,
-    ) -> Tuple[np.ndarray, SimulationMetrics]:
-        start_time = time.perf_counter()
-        rng = np.random.default_rng(seed)
-
-        dt = 1.0 / cls.TRADING_DAYS_PER_YEAR
-        drift = (annual_return - 0.5 * (annual_volatility ** 2)) * dt
-        shocks = annual_volatility * np.sqrt(dt) * rng.standard_normal((horizon_days, num_simulations))
-
-        log_returns = drift + shocks
-        cumulative_growth = np.exp(np.cumsum(log_returns, axis=0))
-        start_row = np.full((1, num_simulations), initial_price)
-        price_paths = np.vstack([start_row, initial_price * cumulative_growth])
-
-        # Terminal distribution metrics
-        final_prices = price_paths[-1]
-        expected_price = float(np.mean(final_prices))
-        expected_roi_pct = ((expected_price / initial_price) - 1.0) * 100.0
-        profit_probability_pct = float(np.mean(final_prices > initial_price) * 100.0)
-
-        # 95% Value at Risk (5th percentile terminal return)
-        fifth_percentile_price = float(np.percentile(final_prices, 5))
-        var_95_pct = ((fifth_percentile_price / initial_price) - 1.0) * 100.0
-
-        # Annualized Sharpe Ratio across simulated daily simple returns
-        daily_returns = np.diff(price_paths, axis=0) / price_paths[:-1]
-        mean_daily = float(np.mean(daily_returns))
-        std_daily = float(np.std(daily_returns))
-        if std_daily > 0:
-            sharpe_ratio = ((mean_daily * cls.TRADING_DAYS_PER_YEAR) - cls.RISK_FREE_RATE) / (
-                std_daily * np.sqrt(cls.TRADING_DAYS_PER_YEAR)
-            )
-        else:
-            sharpe_ratio = 0.0
-
-        # Average Maximum Drawdown across all simulated paths
-        running_peaks = np.maximum.accumulate(price_paths, axis=0)
-        drawdowns = (price_paths - running_peaks) / running_peaks
-        avg_max_drawdown_pct = float(np.mean(np.min(drawdowns, axis=0)) * 100.0)
-
-        latency_ms = (time.perf_counter() - start_time) * 1000.0
-
-        metrics = SimulationMetrics(
-            expected_price=expected_price,
-            expected_roi_pct=expected_roi_pct,
-            var_95_pct=var_95_pct,
-            sharpe_ratio=sharpe_ratio,
-            avg_max_drawdown_pct=avg_max_drawdown_pct,
-            profit_probability_pct=profit_probability_pct,
-            latency_ms=latency_ms,
-        )
-        return price_paths, metrics
+def get_cached_market_snapshot(ticker: str, period: str = "1y") -> Optional[MarketSnapshot]:
+    return fetch_market_snapshot(ticker=ticker, period=period)
 
 
 st.set_page_config(page_title="Quant AI Risk Engine", page_icon="📈", layout="wide")
@@ -163,11 +39,11 @@ with st.sidebar:
     horizon_days = st.slider("Forecast Horizon (Trading Days)", min_value=30, max_value=252, value=90, step=15)
     num_simulations = st.select_slider("Monte Carlo Paths", options=[250, 500, 1000, 2000], value=1000)
     lock_seed = st.checkbox("Lock Seed (Reproducible Run)", value=True)
-    run_sim = st.button("Run Risk Simulation", type="primary", use_container_width=True)
+    st.button("Run Risk Simulation", type="primary", use_container_width=True)
 
 if mode == "Live Market Ticker":
     with st.spinner(f"Fetching historical data for {ticker_input}..."):
-        snapshot = fetch_market_data(ticker_input, period=lookback)
+        snapshot = get_cached_market_snapshot(ticker_input, period=lookback)
 
     if snapshot is None:
         st.error(
@@ -198,7 +74,6 @@ paths, metrics = QuantRiskEngine.run_monte_carlo(
     seed=seed_val,
 )
 
-# Risk verdict banner
 if metrics.sharpe_ratio >= 1.0 and metrics.profit_probability_pct >= 55.0:
     st.success(
         f"✅ {asset_label} | FAVORABLE RISK-ADJUSTED PROFILE | "
@@ -218,7 +93,6 @@ else:
         f"Engine Latency: {metrics.latency_ms:.2f} ms ({num_simulations:,} paths)"
     )
 
-# Calibrated empirical stats row (only shown in live mode)
 if snapshot is not None:
     st.subheader(f"📡 Live Market Calibration — {snapshot.ticker}")
     c1, c2, c3, c4 = st.columns(4)
@@ -234,8 +108,6 @@ col2.metric("Annualized Sharpe Ratio", f"{metrics.sharpe_ratio:.2f}")
 col3.metric("95% Value at Risk (VaR)", f"{metrics.var_95_pct:+.2f}%")
 col4.metric("Avg Max Drawdown", f"{metrics.avg_max_drawdown_pct:.2f}%")
 
-chart_col1, chart_col2 = st.columns(2) if snapshot is not None else (None, None)
-
 confidence_df = pd.DataFrame(
     {
         "95th Percentile (Bull Case)": np.percentile(paths, 95, axis=1),
@@ -244,7 +116,8 @@ confidence_df = pd.DataFrame(
     }
 )
 
-if snapshot is not None and chart_col1 is not None and chart_col2 is not None:
+if snapshot is not None:
+    chart_col1, chart_col2 = st.columns(2)
     with chart_col1:
         st.subheader(f"🕰️ Historical Price Trend ({snapshot.ticker})")
         st.line_chart(snapshot.history_df)
