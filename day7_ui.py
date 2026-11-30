@@ -1,10 +1,16 @@
-from typing import Optional
+from typing import List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 import streamlit as st
 
-from risk_engine import MarketSnapshot, QuantRiskEngine, fetch_market_snapshot
+from risk_engine import (
+    MarketSnapshot,
+    PortfolioSnapshot,
+    QuantRiskEngine,
+    fetch_market_snapshot,
+    fetch_portfolio_snapshot,
+)
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -12,24 +18,45 @@ def get_cached_market_snapshot(ticker: str, period: str = "1y") -> Optional[Mark
     return fetch_market_snapshot(ticker=ticker, period=period)
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_cached_portfolio_snapshot(tickers: Tuple[str, ...], period: str = "1y") -> Optional[PortfolioSnapshot]:
+    return fetch_portfolio_snapshot(tickers=list(tickers), period=period)
+
+
 st.set_page_config(page_title="Quant AI Risk Engine", page_icon="📈", layout="wide")
 st.title("📈 Live Quantitative Risk & Monte Carlo Engine")
 st.markdown(
-    "Calibrates Geometric Brownian Motion (GBM) directly from **live historical market data** "
-    "to compute forward **Sharpe Ratio**, **95% Value at Risk (VaR)**, and **Maximum Drawdown**."
+    "Vectorized Geometric Brownian Motion (GBM) & **Cholesky Correlated Portfolio** simulator "
+    "computing **Sharpe Ratio**, **95% VaR**, **95% CVaR (Expected Shortfall)**, and **Maximum Drawdown**."
 )
 
 with st.sidebar:
     st.header("⚙️ Engine Mode & Parameters")
-    mode = st.radio("Data Source", ["Live Market Ticker", "Custom Stress Test"])
+    mode = st.radio(
+        "Simulation Mode",
+        ["Live Market Ticker", "Multi-Asset Portfolio (Cholesky)", "Custom Stress Test"],
+    )
 
-    snapshot: Optional[MarketSnapshot] = None
     if mode == "Live Market Ticker":
         preset = st.selectbox(
             "Popular Tickers",
             ["NVDA", "AAPL", "MSFT", "RELIANCE.NS", "TCS.NS", "BTC-USD", "Custom..."],
         )
         ticker_input = st.text_input("Enter Yahoo Finance Ticker", value="GOOGL") if preset == "Custom..." else preset
+        lookback = st.selectbox("Calibration Lookback", ["6mo", "1y", "2y"], index=1)
+    elif mode == "Multi-Asset Portfolio (Cholesky)":
+        basket = st.selectbox(
+            "Portfolio Basket",
+            ["US Tech Trio", "India NSE Leaders", "Custom Basket"],
+        )
+        if basket == "US Tech Trio":
+            selected_tickers: List[str] = ["NVDA", "AAPL", "MSFT"]
+        elif basket == "India NSE Leaders":
+            selected_tickers = ["RELIANCE.NS", "TCS.NS", "HDFCBANK.NS"]
+        else:
+            raw_tickers = st.text_input("Comma-separated Tickers (2-6)", value="NVDA, AAPL, GLD")
+            selected_tickers = [t.strip().upper() for t in raw_tickers.split(",") if t.strip()]
+        initial_capital = st.number_input("Initial Portfolio Capital", min_value=100.0, value=10000.0, step=1000.0)
         lookback = st.selectbox("Calibration Lookback", ["6mo", "1y", "2y"], index=1)
     else:
         initial_price = st.number_input("Initial Asset Price ($)", min_value=1.0, value=100.0, step=10.0)
@@ -41,89 +68,153 @@ with st.sidebar:
     lock_seed = st.checkbox("Lock Seed (Reproducible Run)", value=True)
     st.button("Run Risk Simulation", type="primary", use_container_width=True)
 
-if mode == "Live Market Ticker":
-    with st.spinner(f"Fetching historical data for {ticker_input}..."):
-        snapshot = get_cached_market_snapshot(ticker_input, period=lookback)
+seed_val = 42 if lock_seed else None
 
-    if snapshot is None:
-        st.error(
-            f"Could not retrieve sufficient market data for `{ticker_input}`. "
-            "Check the ticker symbol (append `.NS` for NSE India stocks like `INFY.NS`)."
-        )
+if mode == "Multi-Asset Portfolio (Cholesky)":
+    if len(set(selected_tickers)) < 2:
+        st.error("Enter at least 2 unique tickers to run a correlated Cholesky portfolio simulation.")
         st.stop()
 
-    currency = snapshot.currency_symbol
-    start_price = snapshot.current_price
-    mu = snapshot.annualized_return
-    sigma = snapshot.annualized_volatility
-    asset_label = f"{snapshot.ticker} ({lookback} Calibration)"
+    with st.spinner(f"Calibrating empirical covariance matrix for {', '.join(selected_tickers)}..."):
+        port_snap = get_cached_portfolio_snapshot(tuple(selected_tickers), period=lookback)
+
+    if port_snap is None:
+        st.error(f"Could not fetch aligned historical prices for `{', '.join(selected_tickers)}`.")
+        st.stop()
+
+    weights = [1.0 / len(port_snap.tickers)] * len(port_snap.tickers)
+    paths, metrics = QuantRiskEngine.run_portfolio_monte_carlo(
+        initial_capital=float(initial_capital),
+        weights=weights,
+        annual_returns=port_snap.annualized_returns,
+        annual_volatilities=port_snap.annualized_volatilities,
+        correlation_matrix=port_snap.correlation_matrix,
+        horizon_days=horizon_days,
+        num_simulations=num_simulations,
+        seed=seed_val,
+    )
+    currency = port_snap.currency_symbol
+
+    st.info(
+        f"🔗 Cholesky Correlated Portfolio ({', '.join(port_snap.tickers)}) | "
+        f"Equal Weights ({100 / len(port_snap.tickers):.1f}% each) | "
+        f"Win Prob: {metrics.profit_probability_pct:.1f}% | "
+        f"Engine Latency: {metrics.latency_ms:.2f} ms ({num_simulations:,} paths)"
+    )
+
+    st.subheader(f"📌 {horizon_days}-Day Correlated Portfolio Risk Metrics")
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Expected Value", f"{currency}{metrics.expected_value:,.2f}", f"{metrics.expected_roi_pct:+.2f}%")
+    c2.metric("Annualized Sharpe", f"{metrics.sharpe_ratio:.2f}")
+    c3.metric("95% VaR / CVaR", f"{metrics.var_95_pct:+.2f}%", f"CVaR {metrics.cvar_95_pct:+.2f}%", delta_color="off")
+    c4.metric("Avg Max Drawdown", f"{metrics.avg_max_drawdown_pct:.2f}%")
+    c5.metric("Diversification Edge", f"-{metrics.diversification_benefit_pct:.2f}% vol", f"Port σ {metrics.portfolio_annual_vol_pct:.1f}%", delta_color="off")
+
+    confidence_df = pd.DataFrame(
+        {
+            "95th Percentile (Bull Case)": np.percentile(paths, 95, axis=1),
+            "50th Percentile (Median)": np.percentile(paths, 50, axis=1),
+            "5th Percentile (VaR Floor)": np.percentile(paths, 5, axis=1),
+        }
+    )
+
+    col_left, col_right = st.columns([1, 1.4])
+    with col_left:
+        st.subheader("🧮 Empirical Correlation Matrix")
+        corr_df = pd.DataFrame(
+            port_snap.correlation_matrix,
+            index=port_snap.tickers,
+            columns=port_snap.tickers,
+        )
+        st.dataframe(corr_df.style.format("{:.3f}"), use_container_width=True)
+    with col_right:
+        st.subheader(f"📊 Forward Portfolio Confidence Bands ({num_simulations:,} Paths)")
+        st.line_chart(confidence_df)
+
 else:
-    currency = "$"
-    start_price = float(initial_price)
-    mu = float(custom_return)
-    sigma = float(custom_vol)
-    asset_label = "Custom Stress Scenario"
+    snapshot: Optional[MarketSnapshot] = None
+    if mode == "Live Market Ticker":
+        with st.spinner(f"Fetching historical data for {ticker_input}..."):
+            snapshot = get_cached_market_snapshot(ticker_input, period=lookback)
 
-seed_val = 42 if lock_seed else None
-paths, metrics = QuantRiskEngine.run_monte_carlo(
-    initial_price=start_price,
-    annual_return=mu,
-    annual_volatility=sigma,
-    horizon_days=horizon_days,
-    num_simulations=num_simulations,
-    seed=seed_val,
-)
+        if snapshot is None:
+            st.error(
+                f"Could not retrieve sufficient market data for `{ticker_input}`. "
+                "Check the ticker symbol (append `.NS` for NSE India stocks like `INFY.NS`)."
+            )
+            st.stop()
 
-if metrics.sharpe_ratio >= 1.0 and metrics.profit_probability_pct >= 55.0:
-    st.success(
-        f"✅ {asset_label} | FAVORABLE RISK-ADJUSTED PROFILE | "
-        f"Win Prob: {metrics.profit_probability_pct:.1f}% | "
-        f"Engine Latency: {metrics.latency_ms:.2f} ms ({num_simulations:,} paths)"
-    )
-elif metrics.sharpe_ratio >= 0.0:
-    st.warning(
-        f"⚠️ {asset_label} | MODERATE / NEUTRAL EDGE | "
-        f"Win Prob: {metrics.profit_probability_pct:.1f}% | "
-        f"Engine Latency: {metrics.latency_ms:.2f} ms ({num_simulations:,} paths)"
-    )
-else:
-    st.error(
-        f"❌ {asset_label} | NEGATIVE RISK-ADJUSTED RETURN | "
-        f"Win Prob: {metrics.profit_probability_pct:.1f}% | "
-        f"Engine Latency: {metrics.latency_ms:.2f} ms ({num_simulations:,} paths)"
+        currency = snapshot.currency_symbol
+        start_price = snapshot.current_price
+        mu = snapshot.annualized_return
+        sigma = snapshot.annualized_volatility
+        asset_label = f"{snapshot.ticker} ({lookback} Calibration)"
+    else:
+        currency = "$"
+        start_price = float(initial_price)
+        mu = float(custom_return)
+        sigma = float(custom_vol)
+        asset_label = "Custom Stress Scenario"
+
+    paths, metrics = QuantRiskEngine.run_monte_carlo(
+        initial_price=start_price,
+        annual_return=mu,
+        annual_volatility=sigma,
+        horizon_days=horizon_days,
+        num_simulations=num_simulations,
+        seed=seed_val,
     )
 
-if snapshot is not None:
-    st.subheader(f"📡 Live Market Calibration — {snapshot.ticker}")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Spot Price", f"{currency}{snapshot.current_price:,.2f}")
-    c2.metric("Calibrated Annual Drift (μ)", f"{snapshot.annualized_return * 100:+.2f}%")
-    c3.metric("Calibrated Volatility (σ)", f"{snapshot.annualized_volatility * 100:.2f}%")
-    c4.metric("Market Feed Latency", f"{snapshot.fetch_latency_ms:.1f} ms")
+    if metrics.sharpe_ratio >= 1.0 and metrics.profit_probability_pct >= 55.0:
+        st.success(
+            f"✅ {asset_label} | FAVORABLE RISK-ADJUSTED PROFILE | "
+            f"Win Prob: {metrics.profit_probability_pct:.1f}% | "
+            f"Engine Latency: {metrics.latency_ms:.2f} ms ({num_simulations:,} paths)"
+        )
+    elif metrics.sharpe_ratio >= 0.0:
+        st.warning(
+            f"⚠️ {asset_label} | MODERATE / NEUTRAL EDGE | "
+            f"Win Prob: {metrics.profit_probability_pct:.1f}% | "
+            f"Engine Latency: {metrics.latency_ms:.2f} ms ({num_simulations:,} paths)"
+        )
+    else:
+        st.error(
+            f"❌ {asset_label} | NEGATIVE RISK-ADJUSTED RETURN | "
+            f"Win Prob: {metrics.profit_probability_pct:.1f}% | "
+            f"Engine Latency: {metrics.latency_ms:.2f} ms ({num_simulations:,} paths)"
+        )
 
-st.subheader(f"📌 {horizon_days}-Day Forward Risk & Performance Metrics")
-col1, col2, col3, col4 = st.columns(4)
-col1.metric("Expected Price", f"{currency}{metrics.expected_price:,.2f}", f"{metrics.expected_roi_pct:+.2f}%")
-col2.metric("Annualized Sharpe Ratio", f"{metrics.sharpe_ratio:.2f}")
-col3.metric("95% Value at Risk (VaR)", f"{metrics.var_95_pct:+.2f}%")
-col4.metric("Avg Max Drawdown", f"{metrics.avg_max_drawdown_pct:.2f}%")
+    if snapshot is not None:
+        st.subheader(f"📡 Live Market Calibration — {snapshot.ticker}")
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Spot Price", f"{currency}{snapshot.current_price:,.2f}")
+        c2.metric("Calibrated Annual Drift (μ)", f"{snapshot.annualized_return * 100:+.2f}%")
+        c3.metric("Calibrated Volatility (σ)", f"{snapshot.annualized_volatility * 100:.2f}%")
+        c4.metric("Market Feed Latency", f"{snapshot.fetch_latency_ms:.1f} ms")
 
-confidence_df = pd.DataFrame(
-    {
-        "95th Percentile (Bull Case)": np.percentile(paths, 95, axis=1),
-        "50th Percentile (Median)": np.percentile(paths, 50, axis=1),
-        "5th Percentile (VaR Floor)": np.percentile(paths, 5, axis=1),
-    }
-)
+    st.subheader(f"📌 {horizon_days}-Day Forward Risk & Performance Metrics")
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Expected Price", f"{currency}{metrics.expected_price:,.2f}", f"{metrics.expected_roi_pct:+.2f}%")
+    col2.metric("Annualized Sharpe Ratio", f"{metrics.sharpe_ratio:.2f}")
+    col3.metric("95% Value at Risk (VaR)", f"{metrics.var_95_pct:+.2f}%")
+    col4.metric("Avg Max Drawdown", f"{metrics.avg_max_drawdown_pct:.2f}%")
 
-if snapshot is not None:
-    chart_col1, chart_col2 = st.columns(2)
-    with chart_col1:
-        st.subheader(f"🕰️ Historical Price Trend ({snapshot.ticker})")
-        st.line_chart(snapshot.history_df)
-    with chart_col2:
+    confidence_df = pd.DataFrame(
+        {
+            "95th Percentile (Bull Case)": np.percentile(paths, 95, axis=1),
+            "50th Percentile (Median)": np.percentile(paths, 50, axis=1),
+            "5th Percentile (VaR Floor)": np.percentile(paths, 5, axis=1),
+        }
+    )
+
+    if snapshot is not None:
+        chart_col1, chart_col2 = st.columns(2)
+        with chart_col1:
+            st.subheader(f"🕰️ Historical Price Trend ({snapshot.ticker})")
+            st.line_chart(snapshot.history_df)
+        with chart_col2:
+            st.subheader(f"📊 Forward Monte Carlo Bands ({num_simulations:,} Paths)")
+            st.line_chart(confidence_df)
+    else:
         st.subheader(f"📊 Forward Monte Carlo Bands ({num_simulations:,} Paths)")
         st.line_chart(confidence_df)
-else:
-    st.subheader(f"📊 Forward Monte Carlo Bands ({num_simulations:,} Paths)")
-    st.line_chart(confidence_df)
