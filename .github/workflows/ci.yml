@@ -35,7 +35,7 @@ jobs:
       - name: Verify Day 16 DP assertions
         run: python day16_dp_state_machine.py
 
-- name: Verify Day 17 Union-Find assertions
+      - name: Verify Day 17 Union-Find assertions
         run: python day17_union_find.py
 
   docker-build-and-smoke-test:
