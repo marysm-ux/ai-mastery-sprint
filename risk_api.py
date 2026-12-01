@@ -1,10 +1,17 @@
 import asyncio
+import json
+import logging
+import math
+import re
 import time
+import uuid
 from collections import OrderedDict
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import numpy as np
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from risk_engine import (
@@ -14,6 +21,24 @@ from risk_engine import (
     fetch_market_snapshot,
     fetch_portfolio_snapshot,
 )
+
+# Structured JSON logger for production observability
+logger = logging.getLogger("quant_risk_api")
+if not logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(_handler)
+logger.setLevel(logging.INFO)
+logger.propagate = False
+
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9\-_]{1,64}$")
+
+SECURITY_HEADERS: Dict[str, str] = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
 
 
 class MarketTTLCache:
@@ -44,6 +69,54 @@ class MarketTTLCache:
 
     def __len__(self) -> int:
         return len(self._store)
+
+
+class TokenBucketRateLimiter:
+    """
+    Bounded O(1) per-client Token-Bucket rate limiter.
+    Uses monotonic clocks for deterministic refill and LRU eviction on max_clients
+    to protect against spoofed-IP memory exhaustion.
+    """
+
+    def __init__(
+        self,
+        capacity: float = 60.0,
+        refill_rate: float = 1.0,
+        max_clients: int = 10_000,
+    ) -> None:
+        self.capacity = capacity
+        self.refill_rate = refill_rate
+        self.max_clients = max_clients
+        self._buckets: OrderedDict[str, Tuple[float, float]] = OrderedDict()
+
+    def allow(self, client_id: str) -> Tuple[bool, int, float]:
+        now = time.monotonic()
+        entry = self._buckets.get(client_id)
+
+        if entry is not None:
+            tokens, last_refill = entry
+            elapsed = max(0.0, now - last_refill)
+            tokens = min(self.capacity, tokens + (elapsed * self.refill_rate))
+            self._buckets.move_to_end(client_id)
+        else:
+            if len(self._buckets) >= self.max_clients:
+                self._buckets.popitem(last=False)
+            tokens = self.capacity
+
+        if tokens >= 1.0:
+            tokens -= 1.0
+            self._buckets[client_id] = (tokens, now)
+            return True, int(tokens), 0.0
+
+        self._buckets[client_id] = (tokens, now)
+        retry_after = (1.0 - tokens) / self.refill_rate if self.refill_rate > 0 else 60.0
+        return False, 0, retry_after
+
+    def reset(self) -> None:
+        self._buckets.clear()
+
+    def __len__(self) -> int:
+        return len(self._buckets)
 
 
 class TickerSimulationRequest(BaseModel):
@@ -116,12 +189,91 @@ class PortfolioSimulationResponse(BaseModel):
 
 app = FastAPI(
     title="Quantitative Risk Engine API",
-    description="Async microservice exposing single-asset & Cholesky correlated portfolio GBM risk simulations.",
-    version="1.1.0",
+    description="Hardened async microservice exposing single-asset & Cholesky correlated portfolio GBM simulations.",
+    version="1.2.0",
 )
 
 market_cache = MarketTTLCache(max_size=128, ttl_seconds=3600.0)
 portfolio_cache = MarketTTLCache(max_size=64, ttl_seconds=3600.0)
+rate_limiter = TokenBucketRateLimiter(capacity=60.0, refill_rate=1.0, max_clients=10_000)
+
+
+def _resolve_request_id(raw_id: Optional[str]) -> str:
+    if raw_id and _SAFE_REQUEST_ID_RE.match(raw_id):
+        return raw_id
+    return uuid.uuid4().hex[:12]
+
+
+@app.middleware("http")
+async def security_and_telemetry_middleware(request: Request, call_next: Any) -> Response:
+    start = time.perf_counter()
+    request_id = _resolve_request_id(request.headers.get("X-Request-ID"))
+    client_ip = request.client.host if request.client else "unknown"
+    path = request.url.path
+
+    # Always exempt /health so Docker HEALTHCHECK and orchestrator probes are never throttled
+    is_protected = path != "/health"
+    remaining: Optional[int] = None
+
+    if is_protected:
+        allowed, remaining, retry_after = rate_limiter.allow(client_ip)
+        if not allowed:
+            duration_ms = (time.perf_counter() - start) * 1000.0
+            headers = {
+                **SECURITY_HEADERS,
+                "X-Request-ID": request_id,
+                "X-Process-Time-Ms": f"{duration_ms:.3f}",
+                "X-RateLimit-Limit": str(int(rate_limiter.capacity)),
+                "X-RateLimit-Remaining": "0",
+                "Retry-After": str(max(1, math.ceil(retry_after))),
+            }
+            logger.warning(
+                json.dumps(
+                    {
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "request_id": request_id,
+                        "method": request.method,
+                        "path": path,
+                        "client_ip": client_ip,
+                        "status_code": 429,
+                        "rate_limited": True,
+                        "duration_ms": round(duration_ms, 3),
+                    }
+                )
+            )
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Rate limit exceeded. Retry after the specified interval."},
+                headers=headers,
+            )
+
+    response: Response = await call_next(request)
+    duration_ms = (time.perf_counter() - start) * 1000.0
+
+    for header_name, header_val in SECURITY_HEADERS.items():
+        response.headers[header_name] = header_val
+    response.headers["X-Request-ID"] = request_id
+    response.headers["X-Process-Time-Ms"] = f"{duration_ms:.3f}"
+
+    if is_protected and remaining is not None:
+        response.headers["X-RateLimit-Limit"] = str(int(rate_limiter.capacity))
+        response.headers["X-RateLimit-Remaining"] = str(remaining)
+
+    logger.info(
+        json.dumps(
+            {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "request_id": request_id,
+                "method": request.method,
+                "path": path,
+                "client_ip": client_ip,
+                "status_code": response.status_code,
+                "rate_limited": False,
+                "duration_ms": round(duration_ms, 3),
+            }
+        )
+    )
+    return response
 
 
 @app.get("/health")
@@ -129,8 +281,10 @@ async def health_check() -> Dict[str, Any]:
     return {
         "status": "healthy",
         "service": "quant-risk-engine",
+        "version": app.version,
         "cached_tickers": len(market_cache),
         "cached_portfolios": len(portfolio_cache),
+        "active_rate_limit_buckets": len(rate_limiter),
     }
 
 

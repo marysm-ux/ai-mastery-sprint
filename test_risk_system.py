@@ -7,15 +7,23 @@ import pytest
 from fastapi.testclient import TestClient
 
 import risk_api
-from risk_api import MarketTTLCache, app, market_cache, portfolio_cache
+from risk_api import (
+    MarketTTLCache,
+    TokenBucketRateLimiter,
+    app,
+    market_cache,
+    portfolio_cache,
+    rate_limiter,
+)
 from risk_engine import MarketSnapshot, PortfolioSnapshot, QuantRiskEngine
 
 
 @pytest.fixture(autouse=True)
-def clear_api_cache() -> None:
-    """Isolates every test by resetting shared in-memory API caches."""
+def clear_api_state() -> None:
+    """Isolates every test by resetting caches and rate-limit buckets."""
     market_cache._store.clear()
     portfolio_cache._store.clear()
+    rate_limiter.reset()
 
 
 @pytest.fixture
@@ -135,13 +143,10 @@ def test_cholesky_portfolio_diversification_benefit() -> None:
         seed=42,
     )
 
-    # Negatively correlated portfolio must have strictly lower vol and higher diversification benefit
     assert hedged_metrics.portfolio_annual_vol_pct < high_metrics.portfolio_annual_vol_pct
     assert hedged_metrics.diversification_benefit_pct > high_metrics.diversification_benefit_pct
-    # Tail loss invariant: Expected Shortfall (CVaR) is always <= VaR
     assert hedged_metrics.cvar_95_pct <= hedged_metrics.var_95_pct
     assert high_metrics.cvar_95_pct <= high_metrics.var_95_pct
-    # Hedged portfolio should suffer a smaller worst-case tail loss
     assert hedged_metrics.var_95_pct > high_metrics.var_95_pct
 
 
@@ -160,7 +165,7 @@ def test_portfolio_invalid_weights_raises_value_error() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Bounded O(1) TTL-LRU Cache Unit Tests
+# 3. Bounded O(1) TTL-LRU Cache & Token-Bucket Rate Limiter Unit Tests
 # ---------------------------------------------------------------------------
 
 def test_market_ttl_cache_lru_eviction_and_expiration(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -183,8 +188,34 @@ def test_market_ttl_cache_lru_eviction_and_expiration(monkeypatch: pytest.Monkey
     assert cache.get(("MSFT", "1y")) is None
 
 
+def test_token_bucket_burst_refill_and_bounded_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_now = 500.0
+    monkeypatch.setattr(risk_api.time, "monotonic", lambda: fake_now)
+
+    limiter = TokenBucketRateLimiter(capacity=2.0, refill_rate=0.5, max_clients=2)
+
+    # Consume burst capacity of 2 tokens
+    ok1, rem1, _ = limiter.allow("10.0.0.1")
+    ok2, rem2, _ = limiter.allow("10.0.0.1")
+    ok3, rem3, retry3 = limiter.allow("10.0.0.1")
+
+    assert (ok1, rem1) == (True, 1)
+    assert (ok2, rem2) == (True, 0)
+    assert ok3 is False and rem3 == 0 and math.isclose(retry3, 2.0, rel_tol=1e-6)
+
+    # Advance 2 seconds -> refills 1 token (0.5 tokens/sec * 2s)
+    fake_now += 2.0
+    ok4, rem4, _ = limiter.allow("10.0.0.1")
+    assert ok4 is True and rem4 == 0
+
+    # Verify bounded LRU bucket count prevents spoofed-IP memory exhaustion
+    limiter.allow("10.0.0.2")
+    limiter.allow("10.0.0.3")
+    assert len(limiter) == 2
+
+
 # ---------------------------------------------------------------------------
-# 4. Async FastAPI Microservice Contract & Mocked Market Feed Tests
+# 4. Async FastAPI Microservice Contract, Security & Throttling Tests
 # ---------------------------------------------------------------------------
 
 def test_health_endpoint(client: TestClient) -> None:
@@ -195,6 +226,48 @@ def test_health_endpoint(client: TestClient) -> None:
     assert payload["service"] == "quant-risk-engine"
     assert payload["cached_tickers"] == 0
     assert payload["cached_portfolios"] == 0
+
+
+def test_security_and_telemetry_headers_attached(client: TestClient) -> None:
+    # Safe client trace ID should be echoed back
+    res = client.post(
+        "/api/v1/simulate/custom",
+        headers={"X-Request-ID": "trace-abc-123"},
+        json={"initial_price": 100.0, "annual_return": 0.1, "annual_volatility": 0.2},
+    )
+    assert res.status_code == 200
+    assert res.headers["X-Request-ID"] == "trace-abc-123"
+    assert float(res.headers["X-Process-Time-Ms"]) >= 0.0
+    assert res.headers["X-Content-Type-Options"] == "nosniff"
+    assert res.headers["X-Frame-Options"] == "DENY"
+    assert res.headers["Cache-Control"] == "no-store"
+    assert "X-RateLimit-Remaining" in res.headers
+
+    # Unsafe/malformed trace ID must be replaced with a clean generated ID
+    bad_trace_res = client.get("/health", headers={"X-Request-ID": "evil<script>alert(1)</script>"})
+    assert bad_trace_res.status_code == 200
+    assert "<script>" not in bad_trace_res.headers["X-Request-ID"]
+
+
+def test_api_enforces_429_rate_limit_and_exempts_health(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rate_limiter, "capacity", 2.0)
+    monkeypatch.setattr(rate_limiter, "refill_rate", 0.0)
+
+    payload = {"initial_price": 100.0, "annual_return": 0.1, "annual_volatility": 0.2}
+
+    assert client.post("/api/v1/simulate/custom", json=payload).status_code == 200
+    assert client.post("/api/v1/simulate/custom", json=payload).status_code == 200
+
+    throttled = client.post("/api/v1/simulate/custom", json=payload)
+    assert throttled.status_code == 429
+    assert int(throttled.headers["Retry-After"]) >= 1
+    assert throttled.headers["X-RateLimit-Remaining"] == "0"
+    assert throttled.headers["X-Content-Type-Options"] == "nosniff"
+
+    # /health must remain accessible even while the client is rate-limited
+    assert client.get("/health").status_code == 200
 
 
 def test_custom_simulation_endpoint_and_validation(client: TestClient) -> None:
@@ -300,13 +373,11 @@ def test_portfolio_endpoint_mocked_cache_and_validation(
     assert data1["diversification_benefit_pct"] > 0.0
     assert call_count == 1
 
-    # Second call must hit portfolio cache
     res2 = client.post("/api/v1/simulate/portfolio", json=payload)
     assert res2.status_code == 200
     assert res2.json()["cache_hit"] is True
     assert call_count == 1
 
-    # Bad weights (sum != 1.0) must return 422
     bad_res = client.post(
         "/api/v1/simulate/portfolio",
         json={"tickers": ["NVDA", "AAPL"], "weights": [0.8, 0.8]},
