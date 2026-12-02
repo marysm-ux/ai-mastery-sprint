@@ -41,6 +41,9 @@ jobs:
       - name: Verify Day 18 Trie assertions
         run: python day18_trie_prefix_tree.py
 
+      - name: Verify Day 19 Dijkstra assertions
+        run: python day19_dijkstra_shortest_path.py
+
   docker-build-and-smoke-test:
     name: Docker Build & Live /health Smoke Test
     runs-on: ubuntu-latest

@@ -15,7 +15,12 @@ from risk_api import (
     portfolio_cache,
     rate_limiter,
 )
-from risk_engine import MarketSnapshot, PortfolioSnapshot, QuantRiskEngine
+from risk_engine import (
+    MarketSnapshot,
+    PortfolioSnapshot,
+    QuantRiskEngine,
+    _project_onto_simplex,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -47,16 +52,18 @@ def _build_dummy_snapshot(ticker: str = "NVDA", spot: float = 150.0) -> MarketSn
 def _build_dummy_portfolio_snapshot(tickers: List[str]) -> PortfolioSnapshot:
     dates = pd.date_range("2026-01-01", periods=30, freq="B")
     n = len(tickers)
-    corr = np.full((n, n), 0.35)
+    corr = np.full((n, n), 0.30)
     np.fill_diagonal(corr, 1.0)
     history = pd.DataFrame({t: np.linspace(100.0, 120.0, 30) for t in tickers}, index=dates)
     all_inr = all(t.endswith((".NS", ".BO")) for t in tickers)
+    returns = [0.24 - (0.04 * i) for i in range(n)]
+    vols = [0.22 + (0.05 * i) for i in range(n)]
     return PortfolioSnapshot(
         tickers=tickers,
         currency_symbol="₹" if all_inr else "$",
         spot_prices={t: 120.0 for t in tickers},
-        annualized_returns=[0.18] * n,
-        annualized_volatilities=[0.30] * n,
+        annualized_returns=returns,
+        annualized_volatilities=vols,
         correlation_matrix=corr,
         aligned_history_df=history,
         fetch_latency_ms=18.0,
@@ -115,7 +122,7 @@ def test_zero_volatility_matches_analytical_gbm_growth() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. Cholesky Correlated Multi-Asset Portfolio Invariants
+# 2. Cholesky Correlated Portfolio & Markowitz Optimization Invariants
 # ---------------------------------------------------------------------------
 
 def test_cholesky_portfolio_diversification_benefit() -> None:
@@ -164,6 +171,48 @@ def test_portfolio_invalid_weights_raises_value_error() -> None:
         )
 
 
+def test_simplex_projection_enforces_long_only_budget_constraint() -> None:
+    for raw in (np.array([0.6, 0.6]), np.array([2.0, -1.0, 0.2]), np.array([-5.0, -2.0, -3.0])):
+        proj = _project_onto_simplex(raw)
+        assert np.all(proj >= 0.0)
+        assert math.isclose(float(np.sum(proj)), 1.0, abs_tol=1e-9)
+
+
+def test_markowitz_optimizer_dominates_equal_weight_baseline() -> None:
+    # Asset 0: strong return, low vol | Asset 1: moderate | Asset 2: weak return, high vol
+    returns = [0.25, 0.14, 0.06]
+    vols = [0.18, 0.22, 0.45]
+    corr = np.array(
+        [
+            [1.0, 0.20, 0.10],
+            [0.20, 1.0, 0.15],
+            [0.10, 0.15, 1.0],
+        ]
+    )
+
+    opt = QuantRiskEngine.optimize_portfolio_weights(
+        annual_returns=returns,
+        annual_volatilities=vols,
+        correlation_matrix=corr,
+        num_samples=2000,
+        seed=42,
+    )
+
+    # Budget and long-only constraints
+    assert all(w >= 0.0 for w in opt.max_sharpe_weights)
+    assert all(w >= 0.0 for w in opt.min_vol_weights)
+    assert math.isclose(sum(opt.max_sharpe_weights), 1.0, abs_tol=1e-6)
+    assert math.isclose(sum(opt.min_vol_weights), 1.0, abs_tol=1e-6)
+
+    # Mathematical dominance invariants
+    assert opt.max_sharpe_ratio >= opt.equal_weight_sharpe_ratio
+    assert opt.min_vol_vol_pct <= opt.equal_weight_vol_pct
+    assert opt.min_vol_vol_pct <= opt.max_sharpe_vol_pct + 1e-6
+    # Highest risk-adjusted asset (Asset 0) must dominate weakest asset (Asset 2)
+    assert opt.max_sharpe_weights[0] > opt.max_sharpe_weights[2]
+    assert len(opt.frontier_vols_pct) == len(opt.frontier_returns_pct) > 50
+
+
 # ---------------------------------------------------------------------------
 # 3. Bounded O(1) TTL-LRU Cache & Token-Bucket Rate Limiter Unit Tests
 # ---------------------------------------------------------------------------
@@ -194,7 +243,6 @@ def test_token_bucket_burst_refill_and_bounded_memory(monkeypatch: pytest.Monkey
 
     limiter = TokenBucketRateLimiter(capacity=2.0, refill_rate=0.5, max_clients=2)
 
-    # Consume burst capacity of 2 tokens
     ok1, rem1, _ = limiter.allow("10.0.0.1")
     ok2, rem2, _ = limiter.allow("10.0.0.1")
     ok3, rem3, retry3 = limiter.allow("10.0.0.1")
@@ -203,12 +251,10 @@ def test_token_bucket_burst_refill_and_bounded_memory(monkeypatch: pytest.Monkey
     assert (ok2, rem2) == (True, 0)
     assert ok3 is False and rem3 == 0 and math.isclose(retry3, 2.0, rel_tol=1e-6)
 
-    # Advance 2 seconds -> refills 1 token (0.5 tokens/sec * 2s)
     fake_now += 2.0
     ok4, rem4, _ = limiter.allow("10.0.0.1")
     assert ok4 is True and rem4 == 0
 
-    # Verify bounded LRU bucket count prevents spoofed-IP memory exhaustion
     limiter.allow("10.0.0.2")
     limiter.allow("10.0.0.3")
     assert len(limiter) == 2
@@ -229,7 +275,6 @@ def test_health_endpoint(client: TestClient) -> None:
 
 
 def test_security_and_telemetry_headers_attached(client: TestClient) -> None:
-    # Safe client trace ID should be echoed back
     res = client.post(
         "/api/v1/simulate/custom",
         headers={"X-Request-ID": "trace-abc-123"},
@@ -243,7 +288,6 @@ def test_security_and_telemetry_headers_attached(client: TestClient) -> None:
     assert res.headers["Cache-Control"] == "no-store"
     assert "X-RateLimit-Remaining" in res.headers
 
-    # Unsafe/malformed trace ID must be replaced with a clean generated ID
     bad_trace_res = client.get("/health", headers={"X-Request-ID": "evil<script>alert(1)</script>"})
     assert bad_trace_res.status_code == 200
     assert "<script>" not in bad_trace_res.headers["X-Request-ID"]
@@ -266,7 +310,6 @@ def test_api_enforces_429_rate_limit_and_exempts_health(
     assert throttled.headers["X-RateLimit-Remaining"] == "0"
     assert throttled.headers["X-Content-Type-Options"] == "nosniff"
 
-    # /health must remain accessible even while the client is rate-limited
     assert client.get("/health").status_code == 200
 
 
@@ -383,3 +426,45 @@ def test_portfolio_endpoint_mocked_cache_and_validation(
         json={"tickers": ["NVDA", "AAPL"], "weights": [0.8, 0.8]},
     )
     assert bad_res.status_code == 422
+
+
+def test_optimize_portfolio_endpoint_cache_and_invariants(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call_count = 0
+
+    def mock_portfolio_fetch(tickers: List[str], period: str = "1y") -> Optional[PortfolioSnapshot]:
+        nonlocal call_count
+        call_count += 1
+        if "BAD_TICKER" in tickers:
+            return None
+        return _build_dummy_portfolio_snapshot(tickers)
+
+    monkeypatch.setattr(risk_api, "fetch_portfolio_snapshot", mock_portfolio_fetch)
+
+    payload = {
+        "tickers": ["NVDA", "AAPL", "MSFT"],
+        "lookback": "1y",
+        "num_samples": 1500,
+        "seed": 42,
+    }
+
+    res1 = client.post("/api/v1/optimize/portfolio", json=payload)
+    assert res1.status_code == 200
+    data1 = res1.json()
+    assert data1["cache_hit"] is False
+    assert data1["max_sharpe_ratio"] >= data1["equal_weight_sharpe_ratio"]
+    assert math.isclose(sum(data1["max_sharpe_weights"].values()), 1.0, abs_tol=1e-3)
+    assert math.isclose(sum(data1["min_vol_weights"].values()), 1.0, abs_tol=1e-3)
+    assert data1["frontier_points"] > 50
+    assert call_count == 1
+
+    # Second call reuses portfolio_cache
+    res2 = client.post("/api/v1/optimize/portfolio", json=payload)
+    assert res2.status_code == 200
+    assert res2.json()["cache_hit"] is True
+    assert call_count == 1
+
+    # Duplicate tickers -> 422; unfetchable ticker -> 404
+    assert client.post("/api/v1/optimize/portfolio", json={"tickers": ["NVDA", "NVDA"]}).status_code == 422
+    assert client.post("/api/v1/optimize/portfolio", json={"tickers": ["NVDA", "BAD_TICKER"]}).status_code == 404

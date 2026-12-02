@@ -146,6 +146,13 @@ class PortfolioSimulationRequest(BaseModel):
     seed: Optional[int] = Field(default=42)
 
 
+class PortfolioOptimizationRequest(BaseModel):
+    tickers: List[str] = Field(..., min_length=2, max_length=10, examples=[["NVDA", "AAPL", "MSFT"]])
+    lookback: Literal["6mo", "1y", "2y"] = "1y"
+    num_samples: int = Field(default=4000, ge=500, le=20000)
+    seed: Optional[int] = Field(default=42)
+
+
 class SimulationResponse(BaseModel):
     asset: str
     currency: str
@@ -187,10 +194,27 @@ class PortfolioSimulationResponse(BaseModel):
     compute_latency_ms: float
 
 
+class PortfolioOptimizationResponse(BaseModel):
+    tickers: List[str]
+    cache_hit: bool
+    max_sharpe_weights: Dict[str, float]
+    max_sharpe_return_pct: float
+    max_sharpe_vol_pct: float
+    max_sharpe_ratio: float
+    min_vol_weights: Dict[str, float]
+    min_vol_return_pct: float
+    min_vol_vol_pct: float
+    min_vol_sharpe_ratio: float
+    equal_weight_sharpe_ratio: float
+    sharpe_lift: float
+    frontier_points: int
+    compute_latency_ms: float
+
+
 app = FastAPI(
     title="Quantitative Risk Engine API",
-    description="Hardened async microservice exposing single-asset & Cholesky correlated portfolio GBM simulations.",
-    version="1.2.0",
+    description="Hardened async microservice exposing GBM simulations, Cholesky portfolios, and Markowitz optimization.",
+    version="1.3.0",
 )
 
 market_cache = MarketTTLCache(max_size=128, ttl_seconds=3600.0)
@@ -211,7 +235,6 @@ async def security_and_telemetry_middleware(request: Request, call_next: Any) ->
     client_ip = request.client.host if request.client else "unknown"
     path = request.url.path
 
-    # Always exempt /health so Docker HEALTHCHECK and orchestrator probes are never throttled
     is_protected = path != "/health"
     remaining: Optional[int] = None
 
@@ -430,4 +453,50 @@ async def simulate_correlated_portfolio(req: PortfolioSimulationRequest) -> Port
         terminal_p50=round(float(np.percentile(final_values, 50)), 4),
         terminal_p95=round(float(np.percentile(final_values, 95)), 4),
         compute_latency_ms=round(metrics.latency_ms, 4),
+    )
+
+
+@app.post("/api/v1/optimize/portfolio", response_model=PortfolioOptimizationResponse)
+async def optimize_portfolio_allocation(req: PortfolioOptimizationRequest) -> PortfolioOptimizationResponse:
+    cleaned_tickers = [t.strip().upper() for t in req.tickers if t.strip()]
+    if len(set(cleaned_tickers)) < 2 or len(cleaned_tickers) != len(set(cleaned_tickers)):
+        raise HTTPException(status_code=422, detail="Provide at least 2 unique non-empty tickers.")
+
+    cache_key = (tuple(cleaned_tickers), req.lookback)
+    snapshot: Optional[PortfolioSnapshot] = portfolio_cache.get(cache_key)
+    cache_hit = snapshot is not None
+
+    if snapshot is None:
+        snapshot = await asyncio.to_thread(fetch_portfolio_snapshot, cleaned_tickers, req.lookback)
+        if snapshot is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Unable to fetch aligned market history for portfolio {cleaned_tickers}.",
+            )
+        portfolio_cache.set(cache_key, snapshot)
+
+    opt = await asyncio.to_thread(
+        QuantRiskEngine.optimize_portfolio_weights,
+        snapshot.annualized_returns,
+        snapshot.annualized_volatilities,
+        snapshot.correlation_matrix,
+        req.num_samples,
+        req.seed,
+    )
+
+    return PortfolioOptimizationResponse(
+        tickers=snapshot.tickers,
+        cache_hit=cache_hit,
+        max_sharpe_weights={t: round(w, 4) for t, w in zip(snapshot.tickers, opt.max_sharpe_weights)},
+        max_sharpe_return_pct=round(opt.max_sharpe_return_pct, 4),
+        max_sharpe_vol_pct=round(opt.max_sharpe_vol_pct, 4),
+        max_sharpe_ratio=round(opt.max_sharpe_ratio, 4),
+        min_vol_weights={t: round(w, 4) for t, w in zip(snapshot.tickers, opt.min_vol_weights)},
+        min_vol_return_pct=round(opt.min_vol_return_pct, 4),
+        min_vol_vol_pct=round(opt.min_vol_vol_pct, 4),
+        min_vol_sharpe_ratio=round(opt.min_vol_sharpe_ratio, 4),
+        equal_weight_sharpe_ratio=round(opt.equal_weight_sharpe_ratio, 4),
+        sharpe_lift=round(opt.sharpe_lift, 4),
+        frontier_points=len(opt.frontier_vols_pct),
+        compute_latency_ms=round(opt.latency_ms, 4),
     )

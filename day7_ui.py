@@ -26,8 +26,8 @@ def get_cached_portfolio_snapshot(tickers: Tuple[str, ...], period: str = "1y") 
 st.set_page_config(page_title="Quant AI Risk Engine", page_icon="📈", layout="wide")
 st.title("📈 Live Quantitative Risk & Monte Carlo Engine")
 st.markdown(
-    "Vectorized Geometric Brownian Motion (GBM) & **Cholesky Correlated Portfolio** simulator "
-    "computing **Sharpe Ratio**, **95% VaR**, **95% CVaR (Expected Shortfall)**, and **Maximum Drawdown**."
+    "Vectorized Geometric Brownian Motion (GBM), **Cholesky Correlated Portfolio**, and "
+    "**Markowitz Mean-Variance Optimizer** computing **Sharpe Ratio**, **95% VaR**, **95% CVaR**, and **Efficient Frontier**."
 )
 
 with st.sidebar:
@@ -56,6 +56,10 @@ with st.sidebar:
         else:
             raw_tickers = st.text_input("Comma-separated Tickers (2-6)", value="NVDA, AAPL, GLD")
             selected_tickers = [t.strip().upper() for t in raw_tickers.split(",") if t.strip()]
+        allocation_strategy = st.selectbox(
+            "Weight Allocation Strategy",
+            ["Max Sharpe (Markowitz Optimal)", "Min Volatility (Defensive)", "Equal Weight (1/N)"],
+        )
         initial_capital = st.number_input("Initial Portfolio Capital", min_value=100.0, value=10000.0, step=1000.0)
         lookback = st.selectbox("Calibration Lookback", ["6mo", "1y", "2y"], index=1)
     else:
@@ -75,14 +79,28 @@ if mode == "Multi-Asset Portfolio (Cholesky)":
         st.error("Enter at least 2 unique tickers to run a correlated Cholesky portfolio simulation.")
         st.stop()
 
-    with st.spinner(f"Calibrating empirical covariance matrix for {', '.join(selected_tickers)}..."):
+    with st.spinner(f"Calibrating empirical covariance matrix & Markowitz frontier for {', '.join(selected_tickers)}..."):
         port_snap = get_cached_portfolio_snapshot(tuple(selected_tickers), period=lookback)
 
     if port_snap is None:
         st.error(f"Could not fetch aligned historical prices for `{', '.join(selected_tickers)}`.")
         st.stop()
 
-    weights = [1.0 / len(port_snap.tickers)] * len(port_snap.tickers)
+    opt = QuantRiskEngine.optimize_portfolio_weights(
+        annual_returns=port_snap.annualized_returns,
+        annual_volatilities=port_snap.annualized_volatilities,
+        correlation_matrix=port_snap.correlation_matrix,
+        num_samples=4000,
+        seed=seed_val,
+    )
+
+    if allocation_strategy == "Max Sharpe (Markowitz Optimal)":
+        weights = opt.max_sharpe_weights
+    elif allocation_strategy == "Min Volatility (Defensive)":
+        weights = opt.min_vol_weights
+    else:
+        weights = [1.0 / len(port_snap.tickers)] * len(port_snap.tickers)
+
     paths, metrics = QuantRiskEngine.run_portfolio_monte_carlo(
         initial_capital=float(initial_capital),
         weights=weights,
@@ -96,19 +114,24 @@ if mode == "Multi-Asset Portfolio (Cholesky)":
     currency = port_snap.currency_symbol
 
     st.info(
-        f"🔗 Cholesky Correlated Portfolio ({', '.join(port_snap.tickers)}) | "
-        f"Equal Weights ({100 / len(port_snap.tickers):.1f}% each) | "
+        f"🔗 {allocation_strategy} ({', '.join(port_snap.tickers)}) | "
+        f"Markowitz Sharpe Lift vs Equal Weight: {opt.sharpe_lift:+.2f} | "
         f"Win Prob: {metrics.profit_probability_pct:.1f}% | "
-        f"Engine Latency: {metrics.latency_ms:.2f} ms ({num_simulations:,} paths)"
+        f"Compute: {metrics.latency_ms + opt.latency_ms:.2f} ms"
     )
 
     st.subheader(f"📌 {horizon_days}-Day Correlated Portfolio Risk Metrics")
     c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Expected Value", f"{currency}{metrics.expected_value:,.2f}", f"{metrics.expected_roi_pct:+.2f}%")
-    c2.metric("Annualized Sharpe", f"{metrics.sharpe_ratio:.2f}")
+    c2.metric("Annualized Sharpe", f"{metrics.sharpe_ratio:.2f}", f"Opt {opt.max_sharpe_ratio:.2f}", delta_color="off")
     c3.metric("95% VaR / CVaR", f"{metrics.var_95_pct:+.2f}%", f"CVaR {metrics.cvar_95_pct:+.2f}%", delta_color="off")
     c4.metric("Avg Max Drawdown", f"{metrics.avg_max_drawdown_pct:.2f}%")
-    c5.metric("Diversification Edge", f"-{metrics.diversification_benefit_pct:.2f}% vol", f"Port σ {metrics.portfolio_annual_vol_pct:.1f}%", delta_color="off")
+    c5.metric(
+        "Diversification Edge",
+        f"-{metrics.diversification_benefit_pct:.2f}% vol",
+        f"Port σ {metrics.portfolio_annual_vol_pct:.1f}%",
+        delta_color="off",
+    )
 
     confidence_df = pd.DataFrame(
         {
@@ -120,6 +143,17 @@ if mode == "Multi-Asset Portfolio (Cholesky)":
 
     col_left, col_right = st.columns([1, 1.4])
     with col_left:
+        st.subheader("⚖️ Markowitz Optimal Weights")
+        weights_df = pd.DataFrame(
+            {
+                "Max Sharpe": [f"{w * 100:.1f}%" for w in opt.max_sharpe_weights],
+                "Min Volatility": [f"{w * 100:.1f}%" for w in opt.min_vol_weights],
+                "Active Weight": [f"{w * 100:.1f}%" for w in weights],
+            },
+            index=port_snap.tickers,
+        )
+        st.dataframe(weights_df, use_container_width=True)
+
         st.subheader("🧮 Empirical Correlation Matrix")
         corr_df = pd.DataFrame(
             port_snap.correlation_matrix,
@@ -127,9 +161,28 @@ if mode == "Multi-Asset Portfolio (Cholesky)":
             columns=port_snap.tickers,
         )
         st.dataframe(corr_df.style.format("{:.3f}"), use_container_width=True)
+
     with col_right:
         st.subheader(f"📊 Forward Portfolio Confidence Bands ({num_simulations:,} Paths)")
         st.line_chart(confidence_df)
+
+        st.subheader("🎯 Markowitz Efficient Frontier (Risk vs Return)")
+        frontier_df = pd.DataFrame(
+            {
+                "Annual Volatility (%)": opt.frontier_vols_pct
+                + [opt.max_sharpe_vol_pct, opt.min_vol_vol_pct, opt.equal_weight_vol_pct],
+                "Expected Return (%)": opt.frontier_returns_pct
+                + [opt.max_sharpe_return_pct, opt.min_vol_return_pct, opt.equal_weight_return_pct],
+                "Portfolio": (["Feasible Cloud"] * len(opt.frontier_vols_pct))
+                + ["Max Sharpe", "Min Volatility", "Equal Weight"],
+            }
+        )
+        st.scatter_chart(
+            frontier_df,
+            x="Annual Volatility (%)",
+            y="Expected Return (%)",
+            color="Portfolio",
+        )
 
 else:
     snapshot: Optional[MarketSnapshot] = None
