@@ -468,3 +468,33 @@ def test_optimize_portfolio_endpoint_cache_and_invariants(
     # Duplicate tickers -> 422; unfetchable ticker -> 404
     assert client.post("/api/v1/optimize/portfolio", json={"tickers": ["NVDA", "NVDA"]}).status_code == 422
     assert client.post("/api/v1/optimize/portfolio", json={"tickers": ["NVDA", "BAD_TICKER"]}).status_code == 404
+
+# ---------------------------------------------------------------------------
+# 5. Sweep-Line Concurrency & Async Load-Testing Benchmarks
+# ---------------------------------------------------------------------------
+
+def test_sweep_line_peak_concurrency_invariants() -> None:
+    from day20_sweep_line_concurrency import max_concurrent_intervals
+
+    assert max_concurrent_intervals([(0.0, 10.0), (10.0, 20.0)]) == 1
+    assert max_concurrent_intervals([(0.0, 10.0), (2.0, 8.0), (5.0, 12.0)]) == 3
+    assert max_concurrent_intervals([(5.0, 5.0), (10.0, 2.0)]) == 0
+
+
+def test_async_load_benchmark_sla_and_flood_protection() -> None:
+    import asyncio
+    from benchmark_load import run_flood_protection_check, run_throughput_benchmark
+
+    load_report = asyncio.run(
+        run_throughput_benchmark(total_requests=24, concurrency=6, num_simulations=250)
+    )
+    assert load_report.success_count == 24
+    assert load_report.error_count == 0
+    assert load_report.throughput_rps > 0.0
+    assert 0.0 <= load_report.p50_ms <= load_report.p95_ms <= load_report.p99_ms
+    assert 1 <= load_report.peak_in_flight <= 6
+
+    flood_report = asyncio.run(run_flood_protection_check(bucket_capacity=10, burst_requests=15))
+    assert flood_report.allowed_200 == 10
+    assert flood_report.throttled_429 == 5
+    assert flood_report.health_status_during_flood == 200
